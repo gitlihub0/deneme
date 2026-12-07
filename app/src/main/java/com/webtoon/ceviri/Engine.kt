@@ -122,7 +122,7 @@ class Engine(
 
         val file = fileFor(url, referer)
         val tile = gate.withPermit { withContext(Dispatchers.Default) { readTile(file, y0, y1) } }
-        val tr = translateAll(tile.blocks.map { it.text })
+        val tr = translateAll(tile.blocks)
 
         val arr = JSONArray()
         tile.blocks.forEachIndexed { k, b ->
@@ -278,9 +278,9 @@ class Engine(
 
     // ---------- çeviri ----------
 
-    private suspend fun translateAll(texts: List<String>): List<String> = coroutineScope {
-        if (texts.isEmpty()) return@coroutineScope emptyList<String>()
-        val items = texts.map { t ->
+    private suspend fun translateAll(blocks: List<Block>): List<String> = coroutineScope {
+        if (blocks.isEmpty()) return@coroutineScope emptyList<String>()
+        val items = blocks.map { it.text }.map { t ->
             val caps = t == t.uppercase() && Regex("[A-Z]").containsMatchIn(t)
             caps to (if (caps) t.lowercase() else t).replace(Regex("\\bi\\b"), "I")
         }
@@ -299,10 +299,146 @@ class Engine(
         } catch (e: Exception) {
             say("Seçilen çeviri motoru çalışmadı (${e.message}); Google kullanıldı.")
         }
-        val res = out ?: items.map { async { googleTr(it.second) } }.awaitAll()
+        val res = out ?: googleWithContext(blocks, items)
         if (res.all { it.isEmpty() }) throw IOException("Çeviri servisine ulaşılamadı (internet var mı?)")
         res.mapIndexed { k, s -> if (items[k].first) s.uppercase(Locale("tr")) else s }
     }
+
+    // ---------- Google için bağlam: ',' / '...' ile biten balonu sıradakiyle birlikte çevir ----------
+
+    private val ctxMaxGroup = 3          // en fazla kaç balon tek cümle gibi çevrilir
+    private val ctxMaxGap = 2.0          // dikey boşluk <= bu sayı x balon yüksekliği
+    private val ctxMaxCenterDist = 1.5   // yatay merkez farkı <= bu sayı x geniş balonun genişliği
+    private val ctxMaxBgDiff = 90        // balon arka plan renkleri en fazla bu kadar farklı olabilir
+    private val dotsRe = Regex("""\.{2,}|…""")
+    private val commaRe = Regex(",")
+
+    private fun bgDiff(a: String, b: String): Int = try {
+        var d = 0
+        for (i in 0 until 3) {
+            val x = Integer.parseInt(a.substring(1 + 2 * i, 3 + 2 * i), 16)
+            val y = Integer.parseInt(b.substring(1 + 2 * i, 3 + 2 * i), 16)
+            d += abs(x - y)
+        }
+        d
+    } catch (e: Exception) {
+        Int.MAX_VALUE
+    }
+
+    /** Birlikte çevrilecek balon grupları (indeks listeleri). Her balon tam bir grupta yer alır. */
+    private fun mergeGroups(blocks: List<Block>, items: List<Pair<Boolean, String>>): List<List<Int>> {
+        val n = blocks.size
+        val next = IntArray(n) { -1 }
+        val taken = BooleanArray(n)
+        // blocks (y, x) sırasında: aday her zaman a'dan sonra gelir, döngü oluşmaz.
+        for (a in 0 until n) {
+            val ta = items[a].second.trimEnd()
+            val comma = ta.endsWith(",")
+            val dots = !comma && (ta.endsWith("...") || ta.endsWith("…"))
+            if (!comma && !dots) continue
+            if (ta.none { it.isLetter() }) continue
+            val A = blocks[a]
+            var best = -1
+            var bestScore = Double.MAX_VALUE
+            for (j in a + 1 until n) {
+                if (taken[j] || items[j].first != items[a].first) continue
+                val B = blocks[j]
+                val hm = max(A.h, B.h).toDouble()
+                val gap = max(0, B.y - (A.y + A.h)).toDouble()
+                if (gap > ctxMaxGap * hm) continue
+                val cxd = abs((A.x + A.w / 2.0) - (B.x + B.w / 2.0))
+                if (cxd > ctxMaxCenterDist * max(A.w, B.w)) continue
+                if (bgDiff(A.bg, B.bg) > ctxMaxBgDiff) continue
+                // "..." sonrası büyük harfle başlıyorsa yeni cümledir; birleştirme
+                if (dots && !items[a].first) {
+                    val c = items[j].second.firstOrNull { it.isLetter() }
+                    if (c != null && c.isUpperCase()) continue
+                }
+                val score = gap + cxd * 0.3
+                if (score < bestScore) { bestScore = score; best = j }
+            }
+            if (best >= 0) { next[a] = best; taken[best] = true }
+        }
+        val covered = BooleanArray(n)
+        val groups = ArrayList<List<Int>>()
+        for (i in 0 until n) {
+            if (covered[i]) continue
+            val g = arrayListOf(i)
+            covered[i] = true
+            var cur = i
+            while (next[cur] >= 0 && g.size < ctxMaxGroup && !covered[next[cur]]) {
+                cur = next[cur]
+                g.add(cur)
+                covered[cur] = true
+            }
+            groups.add(g)
+        }
+        return groups
+    }
+
+    /**
+     * Birleşik çeviriyi, kaynaktaki ',' / '...' konumuna karşılık gelen noktalamadan böler.
+     * Güvenilir bir bölme noktası bulunamazsa null döner (çağıran balonları ayrı çevirir).
+     */
+    private fun splitTranslation(parts: List<String>, tr: String): List<String>? {
+        val joined = parts.joinToString(" ")
+        val cuts = ArrayList<Int>()
+        var lastCut = 0
+        var end = 0 // kaynakta bu parçanın bittiği konum (son harften sonra)
+        for (k in 0 until parts.size - 1) {
+            end = if (k == 0) parts[0].length else end + 1 + parts[k].length
+            val re = if (parts[k].endsWith(",")) commaRe else dotsRe
+            val src = re.findAll(joined).map { it.range.last }.toList()
+            val ord = src.indexOf(end - 1)
+            if (ord < 0) return null
+            val dst = re.findAll(tr).map { it.range.last + 1 }.toList()
+            val pos: Int = if (dst.size == src.size) {
+                dst[ord] // işaret sayısı aynı: aynı sıradakini seç
+            } else {
+                // sayı tutmuyor: kaynaktaki göreli konuma en yakın işareti seç
+                val exp = end.toDouble() / joined.length * tr.length
+                val c = dst.minByOrNull { abs(it - exp) } ?: return null
+                if (abs(c - exp) > 0.3 * tr.length) return null
+                c
+            }
+            if (pos <= lastCut) return null
+            cuts.add(pos)
+            lastCut = pos
+        }
+        val out = ArrayList<String>()
+        var from = 0
+        for (c in cuts + tr.length) {
+            val seg = tr.substring(from, c).trim()
+            if (seg.none { it.isLetter() }) return null
+            out.add(seg)
+            from = c
+        }
+        return out
+    }
+
+    private suspend fun googleWithContext(blocks: List<Block>, items: List<Pair<Boolean, String>>): List<String> =
+        coroutineScope {
+            val res = arrayOfNulls<String>(items.size)
+            mergeGroups(blocks, items).map { g ->
+                async {
+                    if (g.size == 1) {
+                        res[g[0]] = googleTr(items[g[0]].second)
+                    } else {
+                        val parts = g.map { items[it].second.trim() }
+                        val tr = googleTr(parts.joinToString(" "))
+                        val split = if (tr.isEmpty()) null else splitTranslation(parts, tr)
+                        if (split != null) {
+                            g.forEachIndexed { k, idx -> res[idx] = split[k] }
+                        } else {
+                            // bölünemedi: eski davranış, her balon ayrı
+                            g.map { idx -> async { googleTr(items[idx].second) } }
+                                .awaitAll().forEachIndexed { k, t -> res[g[k]] = t }
+                        }
+                    }
+                }
+            }.awaitAll()
+            res.map { it ?: "" }
+        }
 
     private val aiSystem = "Sen bir webtoon ve çizgi roman çevirmenisin. Kullanıcı, aynı sayfadan okuma sırasına göre " +
         "dizilmiş İngilizce konuşma balonlarını JSON dizisi olarak verir. Her balonu doğal, akıcı günlük Türkçeye çevir; " +
