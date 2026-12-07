@@ -23,12 +23,15 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -42,6 +45,7 @@ class MainActivity : Activity() {
     private lateinit var engine: Engine
     private lateinit var shimJs: String
     private lateinit var contentJs: String
+    private lateinit var updater: Updater
     private var translateOn = true
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -106,6 +110,78 @@ class MainActivity : Activity() {
 
         refreshToggle()
         web.loadUrl(prefs.getString("last", null) ?: "https://www.webtoons.com/en/")
+
+        updater = Updater(applicationContext)
+        updater.cleanup()
+        // Açılışta en fazla 6 saatte bir sessizce yeni sürüm ara.
+        val now = System.currentTimeMillis()
+        if (prefs.getBoolean("auto_update", true) && now - prefs.getLong("last_update_check", 0) > 6 * 3600_000L) {
+            prefs.edit().putLong("last_update_check", now).apply()
+            checkUpdate(manual = false)
+        }
+    }
+
+    /** GitHub'da yeni sürüm var mı diye bakar; varsa onay penceresi açar. */
+    private fun checkUpdate(manual: Boolean) {
+        scope.launch {
+            try {
+                val r = updater.check()
+                if (r == null) {
+                    if (manual) Toast.makeText(this@MainActivity, "Uygulama güncel (v${BuildConfig.VERSION_NAME})", Toast.LENGTH_SHORT).show()
+                } else {
+                    showUpdateDialog(r)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (manual) Toast.makeText(this@MainActivity, "Güncelleme denetlenemedi: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun showUpdateDialog(r: ReleaseInfo) {
+        if (isFinishing) return
+        val mb = if (r.size > 0) " (%.1f MB)".format(r.size / 1048576.0) else ""
+        val notes = if (r.notes.isBlank()) "" else "\n\n" + r.notes.take(600)
+        AlertDialog.Builder(this)
+            .setTitle("Yeni sürüm: ${r.tag}")
+            .setMessage("Şu an: v${BuildConfig.VERSION_NAME}$mb$notes")
+            .setPositiveButton("Güncelle") { _, _ -> downloadAndInstall(r) }
+            .setNegativeButton("Sonra", null)
+            .show()
+    }
+
+    private fun downloadAndInstall(r: ReleaseInfo) {
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        val box = LinearLayout(this).apply {
+            setPadding(48, 32, 48, 8)
+            addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        var job: Job? = null
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("${r.tag} indiriliyor…")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("İptal") { _, _ -> job?.cancel() }
+            .show()
+        job = scope.launch {
+            try {
+                val apk = updater.download(r) { p -> runOnUiThread { bar.progress = p } }
+                dlg.dismiss()
+                if (!updater.install(this@MainActivity, apk)) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Bu uygulama için \"bilinmeyen kaynaklardan yüklemeye\" izin ver, sonra tekrar Güncelle'ye bas.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (e: CancellationException) {
+                dlg.dismiss()
+            } catch (e: Throwable) {
+                dlg.dismiss()
+                Toast.makeText(this@MainActivity, "Güncelleme başarısız: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun refreshToggle() {
@@ -163,6 +239,14 @@ class MainActivity : Activity() {
             text = "Bölümün geri kalanını arka planda önceden çevir"
             isChecked = prefs.getBoolean("prefetch", true)
         }
+        val autoUpd = CheckBox(this).apply {
+            text = "Açılışta güncellemeyi denetle"
+            isChecked = prefs.getBoolean("auto_update", true)
+        }
+        val updBtn = Button(this).apply {
+            text = "Güncellemeleri denetle (v${BuildConfig.VERSION_NAME})"
+            setOnClickListener { checkUpdate(manual = true) }
+        }
         val engineSp = spinner(
             listOf("Google Translate (ücretsiz)", "DeepL (anahtar gerekir)", "Yapay zekâ modeli (anahtar gerekir)"),
             engines.indexOf(prefs.getString("engine", "google") ?: "google").coerceAtLeast(0)
@@ -179,6 +263,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
             addView(cb)
+            addView(autoUpd)
+            addView(updBtn)
             addView(label("Çeviri motoru"))
             addView(engineSp)
             addView(label("DeepL"))
@@ -194,6 +280,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Kaydet") { _, _ ->
                 prefs.edit()
                     .putBoolean("prefetch", cb.isChecked)
+                    .putBoolean("auto_update", autoUpd.isChecked)
                     .putString("engine", engines[engineSp.selectedItemPosition])
                     .putString("deepl", deeplKey.text.toString().trim())
                     .putString("ai_provider", providers[provSp.selectedItemPosition])
