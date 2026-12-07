@@ -5,6 +5,12 @@ name: Sürüm yayınla
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Yayınlanacak sürüm etiketi (ör. v1.0.1)"
+        required: true
+        default: "v1.0.1"
 
 permissions:
   contents: write
@@ -29,7 +35,7 @@ jobs:
 
       - name: Sürüm numarasını etiketten çıkar
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${{ inputs.tag || github.ref_name }}"
           V="${TAG#v}"
           if ! [[ "$V" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-.*)?$ ]]; then
             echo "::error::Etiket v1.2.3 biçiminde olmalı (şu an: $TAG)"; exit 1
@@ -75,5 +81,5 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" "$APK" --clobber
           else
-            gh release create "$TAG" "$APK" --title "$TAG" --generate-notes
+            gh release create "$TAG" "$APK" --title "$TAG" --generate-notes --target "$GITHUB_SHA"
           fi
