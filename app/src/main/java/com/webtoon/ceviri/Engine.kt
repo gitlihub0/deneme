@@ -253,13 +253,14 @@ class Engine(
                 val t = l.text.trim()
                 if (t.isEmpty()) continue
                 val c = l.confidence
-                if (c > 0f && c < 0.5f) continue
+                if (c > 0f && c < 0.25f) continue
+                val weak = c > 0f && c < 0.5f // orta güven: yalnız düz zeminde kabul edilir
                 val x0 = max(0, r.left)
                 val yy0 = max(0, r.top)
                 val x1 = min(w, r.right)
                 val yy1 = min(h, r.bottom)
                 if (x1 <= x0 || yy1 <= yy0) continue
-                lines.add(Ln(x0, yy0, x1, yy1, t))
+                lines.add(Ln(x0, yy0, x1, yy1, t, weak))
             }
 
             val blocks = ArrayList<Block>()
@@ -278,6 +279,7 @@ class Engine(
                 val yy1 = members.maxOf { it.y1 }
                 val (bg, fg, std) = Vision.sampleColors(px, w, h, Ln(x0, yy0, x1, yy1, ""))
                 if (std >= 50) continue // arka planı karışık: resim üstü efekt yazısı
+                if (members.all { it.weak } && std >= 20) continue
                 blocks.add(Block(t, x0, yy0 + ry0, x1 - x0, yy1 - yy0, bg, fg))
             }
             blocks.sortWith(compareBy({ it.y }, { it.x })) // okuma sırası: yukarıdan aşağı
@@ -291,7 +293,7 @@ class Engine(
         if (texts.isEmpty()) return@coroutineScope emptyList<String>()
         val items = texts.map { t ->
             val caps = t == t.uppercase() && Regex("[A-Z]").containsMatchIn(t)
-            caps to (if (caps) t.lowercase() else t).replace(Regex("\\bi\\b"), "I")
+            caps to (if (caps) sentenceCase(t) else t).replace(Regex("\\bi\\b"), "I")
         }
         val queries = items.map { it.second }
         var out: List<String>? = null
@@ -313,9 +315,14 @@ class Engine(
         res.mapIndexed { k, s -> if (items[k].first) s.uppercase(Locale("tr")) else s }
     }
 
+    private fun sentenceCase(t: String): String =
+        Regex("(^|[.!?…]\\s+)(\\p{Ll})").replace(t.lowercase(Locale.ROOT)) { m ->
+            m.groupValues[1] + m.groupValues[2].uppercase(Locale.ROOT)
+        }
+
     private val aiSystem = "Sen bir webtoon ve çizgi roman çevirmenisin. Kullanıcı, aynı sayfadan okuma sırasına göre " +
         "dizilmiş İngilizce konuşma balonlarını JSON dizisi olarak verir. Her balonu doğal, akıcı günlük Türkçeye çevir; " +
-        "balonlar birbirinin devamı olabilir, bağlamı kullan. Metinde OCR hataları olabilir, anlamı tahmin ederek düzelt. " +
+        "balonlar birbirinin devamı olabilir, bağlamı kullan. Hiçbir İngilizce sözcüğü çevirmeden bırakma. Metinde OCR hataları olabilir, anlamı tahmin ederek düzelt. " +
         "Çeviriyi kısa tut, balona sığmalı. Özel adları koru, ses efektlerini kısaca karşılığıyla yaz. " +
         "Çıktı yalnızca girişle aynı uzunlukta bir JSON dizisi olsun: her öğe ilgili balonun çevirisi. Başka hiçbir şey yazma."
 

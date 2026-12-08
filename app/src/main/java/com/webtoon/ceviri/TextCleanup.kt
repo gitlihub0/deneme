@@ -23,8 +23,8 @@ object TextCleanup {
         t = t.split(Regex("\\s+")).filter { tok ->
             tok.isNotEmpty() &&
                 !tok.all { it in symbolChars } &&
-                !(tok.any { it.isLetter() } && tok.any { it in symbolChars })
-        }.joinToString(" ")
+                (censoredRe.matches(tok) || !(tok.any { it.isLetter() } && tok.any { it in symbolChars }))
+        }.joinToString(" ") { uncensor(it) }
         // Büyük harfli yazıda sık okuma hataları.
         if (t.none { it.isLowerCase() }) {
             t = doubleV.replace(t, "W")
@@ -34,6 +34,26 @@ object TextCleanup {
         t = endQuote.replace(t, "!")
         t = dropTrailingCloser(t)
         return t.trim()
+    }
+
+    // Yıldızlı küfür ("B*ST*RDS", "F***"): çöp sayılmaz, bilinen sözcükse açılır.
+    private val censoredRe = Regex("""^([^\p{L}\p{N}*]*)(\p{L}[\p{L}*]*\*[\p{L}*]*)([^\p{L}\p{N}*]*)$""")
+    private val censorable = ("bastard bastards fuck fucks fucked fucker fuckers fucking motherfucker " +
+        "shit shits shitty bitch bitches damn damned hell ass asshole assholes crap piss pissed").split(" ")
+
+    private fun uncensor(tok: String): String {
+        val m = censoredRe.matchEntire(tok) ?: return tok
+        val (head, core, tail) = m.destructured
+        val word = censorable.firstOrNull { w ->
+            w.length == core.length && w.indices.all { core[it] == '*' || core[it].lowercaseChar() == w[it] }
+        } ?: return tok
+        val letters = core.filter { it.isLetter() }
+        val out = when {
+            letters.length >= 2 && letters.all { it.isUpperCase() } -> word.uppercase(java.util.Locale.ROOT)
+            core[0].isUpperCase() -> word.replaceFirstChar { it.uppercaseChar() }
+            else -> word
+        }
+        return head + out + tail
     }
 
     /** Satır sonundaki eşsiz kapanış imi (balon kenarının okunuşu) atılır. */

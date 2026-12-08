@@ -37,7 +37,11 @@ object SentenceJoin {
         if (b.y <= a.y) return false
         val href = min(a.h, b.h).toDouble()
         val gap = (b.y - (a.y + a.h)).toDouble()
-        if (gap > MAX_GAP * href || gap < -0.3 * href) return false
+        // Koyu / renkli altyazı panelinde ortalanmış satırlar arasındaki boşluk daha büyük olabilir.
+        val panel = colorDist(a.bg, "#ffffff") > 150 && colorDist(a.bg, b.bg) <= 30 &&
+            abs((a.x + a.w / 2.0) - (b.x + b.w / 2.0)) <= 0.15 * max(a.w, b.w)
+        val maxGap = if (panel) 4.5 else MAX_GAP
+        if (gap > maxGap * href || gap < -0.3 * href) return false
         val ovX = (min(a.x + a.w, b.x + b.w) - max(a.x, b.x)).toDouble()
         val cxDist = abs((a.x + a.w / 2.0) - (b.x + b.w / 2.0))
         if (!(ovX >= 0.25 * min(a.w, b.w) || cxDist <= 0.6 * max(a.w, b.w))) return false
