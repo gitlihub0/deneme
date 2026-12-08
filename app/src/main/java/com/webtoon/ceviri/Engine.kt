@@ -117,17 +117,26 @@ class Engine(
         val referer = msg.optString("referer", "")
         val y0 = if (msg.has("y0") && !msg.isNull("y0")) msg.getDouble("y0").toInt() else null
         val y1 = if (msg.has("y1") && !msg.isNull("y1")) msg.getDouble("y1").toInt() else null
-        val key = "$url|$y0|$y1"
+        val join = prefs.getBoolean("join_sentences", true) && prefs.getString("engine", "google") != "ai"
+        val key = "$url|$y0|$y1|$join"
         synchronized(results) { results[key] }?.let { return JSONObject(it) }
 
         val file = fileFor(url, referer)
         val tile = gate.withPermit { withContext(Dispatchers.Default) { readTile(file, y0, y1) } }
-        val tr = translateAll(tile.blocks.map { it.text })
+        // Cümle birleştirme: . ! ? görene kadar balonlar tek parça çevrilir, sonra balonlara dağıtılır.
+        // (Yapay zekâ motoru zaten bütün balonları sırayla ve bağlamıyla aldığı için birleştirilmez.)
+        val chains = if (join) SentenceJoin.chains(tile.blocks) else tile.blocks.indices.map { listOf(it) }
+        val tr = translateAll(chains.map { c -> Vision.joinText(c.map { tile.blocks[it].text }) })
+        val shown = arrayOfNulls<String>(tile.blocks.size)
+        chains.forEachIndexed { ci, c ->
+            val parts = SentenceJoin.split(tr[ci].trim(), c.map { tile.blocks[it].text })
+            c.forEachIndexed { k, bi -> shown[bi] = parts[k] }
+        }
 
         val arr = JSONArray()
         tile.blocks.forEachIndexed { k, b ->
-            val s = tr[k].trim()
-            if (s.isNotEmpty()) {
+            val s = shown[k]
+            if (s != null) {
                 arr.put(
                     JSONObject().put("text", b.text).put("x", b.x).put("y", b.y)
                         .put("w", b.w).put("h", b.h).put("bg", b.bg).put("fg", b.fg).put("tr", s)

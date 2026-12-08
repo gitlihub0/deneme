@@ -239,6 +239,10 @@ class MainActivity : Activity() {
             text = "Bölümün geri kalanını arka planda önceden çevir"
             isChecked = prefs.getBoolean("prefetch", true)
         }
+        val joinCb = CheckBox(this).apply {
+            text = "Cümleyi birleştir (. ! ? görene kadar tek parça çevir)"
+            isChecked = prefs.getBoolean("join_sentences", true)
+        }
         val autoUpd = CheckBox(this).apply {
             text = "Açılışta güncellemeyi denetle"
             isChecked = prefs.getBoolean("auto_update", true)
@@ -263,6 +267,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
             addView(cb)
+            addView(joinCb)
             addView(autoUpd)
             addView(updBtn)
             addView(label("Çeviri motoru"))
@@ -280,6 +285,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Kaydet") { _, _ ->
                 prefs.edit()
                     .putBoolean("prefetch", cb.isChecked)
+                    .putBoolean("join_sentences", joinCb.isChecked)
                     .putBoolean("auto_update", autoUpd.isChecked)
                     .putString("engine", engines[engineSp.selectedItemPosition])
                     .putString("deepl", deeplKey.text.toString().trim())
