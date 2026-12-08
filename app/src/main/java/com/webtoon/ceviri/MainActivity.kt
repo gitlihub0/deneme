@@ -2,9 +2,8 @@ package com.webtoon.ceviri
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Context
-import android.content.SharedPreferences
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -15,45 +14,40 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.ScrollView
-import android.widget.Spinner
-import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+/** Uygulama içi tarayıcı; sayfadaki görselleri okuyup üzerine katman bindirir. */
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var urlBar: EditText
     private lateinit var toggle: Button
-    private lateinit var prefs: SharedPreferences
-    private lateinit var engine: Engine
+    private lateinit var progress: ProgressBar
+    private lateinit var prefs: AppPrefs
+    private lateinit var updates: UpdateHelper
+    private lateinit var engine: PageEngine
     private lateinit var shimJs: String
     private lateinit var contentJs: String
-    private lateinit var updater: Updater
-    private var translateOn = true
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        prefs = getSharedPreferences("wt", Context.MODE_PRIVATE)
-        translateOn = prefs.getBoolean("enabled", true)
+        prefs = AppPrefs(applicationContext)
         shimJs = assets.open("shim.js").bufferedReader().use { it.readText() }
         contentJs = assets.open("content.js").bufferedReader().use { it.readText() }
 
@@ -64,17 +58,31 @@ class MainActivity : Activity() {
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-        engine = Engine(applicationContext, prefs, web.settings.userAgentString)
+
+        engine = PageEngine(applicationContext, prefs, web.settings.userAgentString)
         engine.notice = { msg -> runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() } }
         web.addJavascriptInterface(Bridge(), "WTBridge")
+
         web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val scheme = request?.url?.scheme ?: return false
+                // http/https dışındaki adresleri (intent:, market: vb.) yok say.
+                return scheme != "http" && scheme != "https"
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 if (url != null) urlBar.setText(url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                if (url != null) prefs.edit().putString("last", url).apply()
+                if (url != null) prefs.lastUrl = url
                 inject()
+            }
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                progress.progress = newProgress
+                progress.visibility = if (newProgress in 1..99) ProgressBar.VISIBLE else ProgressBar.GONE
             }
         }
 
@@ -93,111 +101,68 @@ class MainActivity : Activity() {
         }
         toggle = Button(this).apply {
             textSize = 12f
-            setOnClickListener { setTranslate(!translateOn) }
+            setOnClickListener { setEnabled(!prefs.enabled) }
+        }
+        val reloadBtn = Button(this).apply {
+            text = "⟳"
+            setOnClickListener { web.reload() }
         }
         val settingsBtn = Button(this).apply {
             text = "⚙"
-            setOnClickListener { showSettings() }
+            setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
         }
         bar.addView(urlBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(toggle)
+        bar.addView(reloadBtn)
         bar.addView(settingsBtn)
+
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = ProgressBar.GONE
+        }
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(bar)
+        root.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 6))
         root.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
 
         refreshToggle()
-        web.loadUrl(prefs.getString("last", null) ?: "https://www.webtoons.com/en/")
+        web.loadUrl(prefs.lastUrl ?: prefs.homeUrl)
 
-        updater = Updater(applicationContext)
-        updater.cleanup()
+        updates = UpdateHelper(this, scope)
+        updates.cleanup()
         // Açılışta en fazla 6 saatte bir sessizce yeni sürüm ara.
         val now = System.currentTimeMillis()
-        if (prefs.getBoolean("auto_update", true) && now - prefs.getLong("last_update_check", 0) > 6 * 3600_000L) {
-            prefs.edit().putLong("last_update_check", now).apply()
-            checkUpdate(manual = false)
+        if (prefs.autoUpdate && now - prefs.lastUpdateCheck > 6 * 3600_000L) {
+            prefs.lastUpdateCheck = now
+            updates.check(manual = false)
         }
     }
 
-    /** GitHub'da yeni sürüm var mı diye bakar; varsa onay penceresi açar. */
-    private fun checkUpdate(manual: Boolean) {
-        scope.launch {
-            try {
-                val r = updater.check()
-                if (r == null) {
-                    if (manual) Toast.makeText(this@MainActivity, "Uygulama güncel (v${BuildConfig.VERSION_NAME})", Toast.LENGTH_SHORT).show()
-                } else {
-                    showUpdateDialog(r)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                if (manual) Toast.makeText(this@MainActivity, "Güncelleme denetlenemedi: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun showUpdateDialog(r: ReleaseInfo) {
-        if (isFinishing) return
-        val mb = if (r.size > 0) " (%.1f MB)".format(r.size / 1048576.0) else ""
-        val notes = if (r.notes.isBlank()) "" else "\n\n" + r.notes.take(600)
-        AlertDialog.Builder(this)
-            .setTitle("Yeni sürüm: ${r.tag}")
-            .setMessage("Şu an: v${BuildConfig.VERSION_NAME}$mb$notes")
-            .setPositiveButton("Güncelle") { _, _ -> downloadAndInstall(r) }
-            .setNegativeButton("Sonra", null)
-            .show()
-    }
-
-    private fun downloadAndInstall(r: ReleaseInfo) {
-        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-        val box = LinearLayout(this).apply {
-            setPadding(48, 32, 48, 8)
-            addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
-        var job: Job? = null
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("${r.tag} indiriliyor…")
-            .setView(box)
-            .setCancelable(false)
-            .setNegativeButton("İptal") { _, _ -> job?.cancel() }
-            .show()
-        job = scope.launch {
-            try {
-                val apk = updater.download(r) { p -> runOnUiThread { bar.progress = p } }
-                dlg.dismiss()
-                if (!updater.install(this@MainActivity, apk)) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Bu uygulama için \"bilinmeyen kaynaklardan yüklemeye\" izin ver, sonra tekrar Güncelle'ye bas.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            } catch (e: CancellationException) {
-                dlg.dismiss()
-            } catch (e: Throwable) {
-                dlg.dismiss()
-                Toast.makeText(this@MainActivity, "Güncelleme başarısız: ${e.message}", Toast.LENGTH_LONG).show()
-            }
+    override fun onResume() {
+        super.onResume()
+        // Ayarlardan dönünce önceden işleme tercihini sayfaya bildir.
+        if (::web.isInitialized) {
+            web.evaluateJavascript("window.__wtSet && window.__wtSet('prefetch', ${prefs.prefetch})", null)
         }
     }
 
     private fun refreshToggle() {
-        toggle.text = if (translateOn) "Çeviri: AÇIK" else "Çeviri: KAPALI"
+        toggle.text = if (prefs.enabled) "Okuma: AÇIK" else "Okuma: KAPALI"
     }
 
-    private fun setTranslate(v: Boolean) {
-        translateOn = v
-        prefs.edit().putBoolean("enabled", v).apply()
+    private fun setEnabled(v: Boolean) {
+        prefs.enabled = v
         refreshToggle()
         web.evaluateJavascript("window.__wtSet && window.__wtSet('enabled', $v)", null)
     }
 
+    /** Sayfa katmanını (shim + content.js) yükler. */
     private fun inject() {
-        val prefetch = prefs.getBoolean("prefetch", true)
-        val shim = shimJs.replace("__ENABLED__", translateOn.toString()).replace("__PREFETCH__", prefetch.toString())
+        val shim = shimJs
+            .replace("__ENABLED__", prefs.enabled.toString())
+            .replace("__PREFETCH__", prefs.prefetch.toString())
         web.evaluateJavascript(shim + "\n" + contentJs, null)
     }
 
@@ -215,88 +180,10 @@ class MainActivity : Activity() {
         web.requestFocus()
     }
 
-    private fun label(t: String) = TextView(this).apply {
-        text = t
-        textSize = 13f
-        setPadding(0, 28, 0, 0)
-    }
-
-    private fun spinner(items: List<String>, selected: Int) = Spinner(this).apply {
-        adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items)
-        setSelection(selected)
-    }
-
-    private fun field(hintText: String, value: String) = EditText(this).apply {
-        hint = hintText
-        setText(value)
-        setSingleLine()
-    }
-
-    private fun showSettings() {
-        val engines = listOf("google", "deepl", "ai")
-        val providers = listOf("claude", "gemini")
-        val cb = CheckBox(this).apply {
-            text = "Bölümün geri kalanını arka planda önceden çevir"
-            isChecked = prefs.getBoolean("prefetch", true)
-        }
-        val autoUpd = CheckBox(this).apply {
-            text = "Açılışta güncellemeyi denetle"
-            isChecked = prefs.getBoolean("auto_update", true)
-        }
-        val updBtn = Button(this).apply {
-            text = "Güncellemeleri denetle (v${BuildConfig.VERSION_NAME})"
-            setOnClickListener { checkUpdate(manual = true) }
-        }
-        val engineSp = spinner(
-            listOf("Google Translate (ücretsiz)", "DeepL (anahtar gerekir)", "Yapay zekâ modeli (anahtar gerekir)"),
-            engines.indexOf(prefs.getString("engine", "google") ?: "google").coerceAtLeast(0)
-        )
-        val deeplKey = field("DeepL anahtarı", prefs.getString("deepl", "") ?: "")
-        val provSp = spinner(
-            listOf("Claude (Anthropic)", "Gemini (Google)"),
-            providers.indexOf(prefs.getString("ai_provider", "claude") ?: "claude").coerceAtLeast(0)
-        )
-        val aiKey = field("Yapay zekâ API anahtarı", prefs.getString("ai_key", "") ?: "")
-        val aiModel = field("Model adı (boşsa varsayılan)", prefs.getString("ai_model", "") ?: "")
-
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 0)
-            addView(cb)
-            addView(autoUpd)
-            addView(updBtn)
-            addView(label("Çeviri motoru"))
-            addView(engineSp)
-            addView(label("DeepL"))
-            addView(deeplKey)
-            addView(label("Yapay zekâ sağlayıcı"))
-            addView(provSp)
-            addView(aiKey)
-            addView(aiModel)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Ayarlar")
-            .setView(ScrollView(this).apply { addView(box) })
-            .setPositiveButton("Kaydet") { _, _ ->
-                prefs.edit()
-                    .putBoolean("prefetch", cb.isChecked)
-                    .putBoolean("auto_update", autoUpd.isChecked)
-                    .putString("engine", engines[engineSp.selectedItemPosition])
-                    .putString("deepl", deeplKey.text.toString().trim())
-                    .putString("ai_provider", providers[provSp.selectedItemPosition])
-                    .putString("ai_key", aiKey.text.toString().trim())
-                    .putString("ai_model", aiModel.text.toString().trim())
-                    .apply()
-                web.evaluateJavascript("window.__wtSet && window.__wtSet('prefetch', ${cb.isChecked})", null)
-            }
-            .setNegativeButton("İptal", null)
-            .show()
-    }
-
-    /** content.js'ten gelen çeviri isteklerini karşılar. */
+    /** content.js'ten gelen okuma isteklerini karşılar. */
     inner class Bridge {
         @JavascriptInterface
-        fun translate(id: Int, json: String) {
+        fun request(id: Int, json: String) {
             scope.launch {
                 val out = try {
                     engine.handle(JSONObject(json)).toString()

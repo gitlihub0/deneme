@@ -4,8 +4,8 @@ plugins {
 }
 
 // CI sürüm etiketinden (v1.2.3) bu değerleri verir; yerelde varsayılanlar kullanılır.
-val appVersionName = (project.findProperty("appVersionName") as String?) ?: "1.0"
-val appVersionCode = ((project.findProperty("appVersionCode") as String?) ?: "1").toInt()
+val appVersionName = (project.findProperty("appVersionName") as String?) ?: "2.0.0"
+val appVersionCode = ((project.findProperty("appVersionCode") as String?) ?: "20000").toInt()
 // Uygulama içi güncelleme bu depodaki GitHub sürümlerine bakar (CI otomatik doldurur).
 val githubRepo = (project.findProperty("githubRepo") as String?) ?: "KULLANICI_ADIN/webtoon-ceviri"
 
@@ -50,8 +50,8 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

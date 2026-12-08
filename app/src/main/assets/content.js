@@ -144,12 +144,12 @@
     const y0 = i * st.T, y1 = Math.min(st.nh, y0 + st.T);
     try {
       const res = await chrome.runtime.sendMessage({
-        type: 'translate', url: st.src, referer: location.href, y0, y1
+        type: 'read', url: st.src, referer: location.href, y0, y1
       });
       if (!res || res.error) throw new Error((res && res.error) || 'boş cevap');
       if (states.get(img) !== st) return;
       st.tiles.set(i, 'done');
-      // Google Vision tüm görseli tek seferde okur: bütün parçalar tamam
+      // Motor tüm görseli tek seferde okuduysa bütün parçalar tamam
       if (res.covered && res.covered[1] - res.covered[0] >= st.nh * 0.99) {
         for (let k = 0; k * st.T < st.nh; k++) st.tiles.set(k, 'done');
       }
@@ -181,7 +181,7 @@
       el.style.background = b.bg;
       el.style.color = b.fg;
       const span = document.createElement('span');
-      span.textContent = b.tr;
+      span.textContent = b.tr || b.text; // çeviri yoksa okunan metin gösterilir (2. aşama)
       el.appendChild(span);
       st.layer.appendChild(el);
       st.els.push({ el, d });

@@ -17,8 +17,9 @@ object TextCleanup {
         Regex("""\b(IT|THAT|LET|WHAT|HE|SHE|THERE|HERE) S\b""") to "\$1'S"
     )
 
-    fun clean(raw: String): String {
-        var t = loneI.replace(raw, "I")
+    /** [english] false ise yalnızca dile bağlı olmayan temizlik yapılır (İngilizceye özgü düzeltmeler atlanır). */
+    fun clean(raw: String, english: Boolean = true): String {
+        var t = if (english) loneI.replace(raw, "I") else raw
         // Harf ile simge karışmış çöp sözcükleri ("ou$3e") ve yalnız simgeden oluşan parçaları at.
         t = t.split(Regex("\\s+")).filter { tok ->
             tok.isNotEmpty() &&
@@ -26,12 +27,12 @@ object TextCleanup {
                 !(tok.any { it.isLetter() } && tok.any { it in symbolChars })
         }.joinToString(" ")
         // Büyük harfli yazıda sık okuma hataları.
-        if (t.none { it.isLowerCase() }) {
+        if (english && t.none { it.isLowerCase() }) {
             t = doubleV.replace(t, "W")
             for ((re, rep) in capsContractions) t = re.replace(t, rep)
         }
         t = twoDots.replace(t, "...")
-        t = endQuote.replace(t, "!")
+        if (english) t = endQuote.replace(t, "!")
         t = dropTrailingCloser(t)
         return t.trim()
     }
@@ -82,7 +83,8 @@ object TextCleanup {
     }
 
     /** En az 3 sözcük, en az 2 bozuk sözcük, harflerin en az üçte biri bozuk sözcüklerde ve sözcüklerin yarısından azı sık sözcükse. */
-    fun looksGarbled(text: String): Boolean {
+    fun looksGarbled(text: String, english: Boolean = true): Boolean {
+        if (!english) return false // sözcük listesi ve harf kuralları yalnızca İngilizce için
         val words = wordRe.findAll(text).map { it.value }.filter { w -> w.any { it.isLetter() } }.toList()
         if (words.size < 3) return false
         var bad = 0

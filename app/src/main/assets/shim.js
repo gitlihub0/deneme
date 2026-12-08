@@ -20,7 +20,7 @@
       return new Promise(function (res) {
         const id = ++seq;
         pending[id] = res;
-        try { WTBridge.translate(id, JSON.stringify(msg)); }
+        try { WTBridge.request(id, JSON.stringify(msg)); }
         catch (e) { delete pending[id]; res({ error: String(e) }); }
       });
     }
