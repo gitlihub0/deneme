@@ -140,12 +140,29 @@
     }
   }
 
+  // Dikey olarak bitişik, aynı genişlikteki komşu resim (cümle resim sınırını aşabilir).
+  // dir: -1 üstteki, +1 alttaki. Yüklenmemiş / uygun olmayan komşu için null.
+  function neighborSrc(img, dir) {
+    const r = img.getBoundingClientRect();
+    for (const o of tracked) {
+      if (o === img || !o.isConnected || !eligible(o)) continue;
+      const ro = o.getBoundingClientRect();
+      if (Math.abs(ro.width - r.width) > 4 || Math.abs(ro.left - r.left) > 4) continue;
+      const gap = dir < 0 ? r.top - ro.bottom : ro.top - r.bottom;
+      if (gap < -4 || gap > 30) continue;
+      const src = o.currentSrc || o.src;
+      if (src && !src.startsWith('blob:') && !src.startsWith('data:')) return src;
+    }
+    return null;
+  }
+
   async function runTile({ img, st, i }) {
     const y0 = i * st.T, y1 = Math.min(st.nh, y0 + st.T);
     try {
-      const res = await chrome.runtime.sendMessage({
-        type: 'translate', url: st.src, referer: location.href, y0, y1
-      });
+      const msg = { type: 'translate', url: st.src, referer: location.href, y0, y1 };
+      if (y0 === 0) { const p = neighborSrc(img, -1); if (p) msg.prev = p; }
+      if (y1 >= st.nh) { const n = neighborSrc(img, 1); if (n) msg.next = n; }
+      const res = await chrome.runtime.sendMessage(msg);
       if (!res || res.error) throw new Error((res && res.error) || 'boş cevap');
       if (states.get(img) !== st) return;
       st.tiles.set(i, 'done');

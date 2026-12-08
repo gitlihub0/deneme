@@ -10,6 +10,7 @@ import android.webkit.CookieManager
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +41,17 @@ import kotlin.math.min
 
 /** Görselin bir parçası: okunan aralık ve (çevrilmemiş) balonlar. */
 private class Tile(val w: Int, val h: Int, val ry0: Int, val ry1: Int, val blocks: List<Block>)
+
+/** İki resmin birleşim yerinde bulunan, resim sınırını aşan cümlenin bir resme düşen parçası. */
+private class SeamOut(
+    val side: Int, val x: Int, val y: Int, val w: Int, val h: Int,
+    val bg: String, val fg: String, val tr: String, val cover: List<IntArray>
+)
+
+/** Sınır analizi sonucu (side 0 = üstteki resmin altı, side 1 = alttaki resmin üstü). */
+private class Seam(val outs: List<SeamOut>)
+
+private class SItem(val side: Int, val orig: Block, val sh: Block)
 
 /** Büyük webtoon görselini belleğe tamamen yüklemeden bölge bölge okumak için sarmalayıcı. */
 private class Src(file: File) : Closeable {
@@ -95,6 +107,8 @@ class Engine(
     }
     private val downloads = LinkedHashMap<String, Deferred<File>>()
 
+    private val EDGE = 700 // resim sınırında okunan şerit yüksekliği (görsel pikseli)
+
     /** Kullanıcıya kısa uyarı göstermek için (ör. seçilen çeviri motoru çalışmadı). */
     var notice: ((String) -> Unit)? = null
     private var lastSay = 0L
@@ -117,41 +131,147 @@ class Engine(
         val referer = msg.optString("referer", "")
         val y0 = if (msg.has("y0") && !msg.isNull("y0")) msg.getDouble("y0").toInt() else null
         val y1 = if (msg.has("y1") && !msg.isNull("y1")) msg.getDouble("y1").toInt() else null
+        val prevUrl = msg.optString("prev", "").takeIf { it.startsWith("http") }
+        val nextUrl = msg.optString("next", "").takeIf { it.startsWith("http") }
         val join = prefs.getBoolean("join_sentences", true) && prefs.getString("engine", "google") != "ai"
-        val key = "$url|$y0|$y1|$join"
+        val key = "$url|$y0|$y1|$join|$prevUrl|$nextUrl"
         synchronized(results) { results[key] }?.let { return JSONObject(it) }
 
         val file = fileFor(url, referer)
         val tile = gate.withPermit { withContext(Dispatchers.Default) { readTile(file, y0, y1) } }
-        // Cümle birleştirme: . ! ? görene kadar balonlar tek parça çevrilir, sonra balonlara dağıtılır.
-        // (Yapay zekâ motoru zaten bütün balonları sırayla ve bağlamıyla aldığı için birleştirilmez.)
-        val chains = if (join) SentenceJoin.chains(tile.blocks) else tile.blocks.indices.map { listOf(it) }
-        val tr = translateAll(chains.map { c -> Vision.joinText(c.map { tile.blocks[it].text }) })
-        val arr = JSONArray()
-        fun put(b: Block, s: String) {
-            arr.put(
-                JSONObject().put("text", b.text).put("x", b.x).put("y", b.y)
-                    .put("w", b.w).put("h", b.h).put("bg", b.bg).put("fg", b.fg).put("tr", s)
-            )
-        }
-        val ry = tile.ry0 // GEÇİCİ teşhis: parçanın başladığı satır
-        chains.forEachIndexed { ci, c ->
-            val members = c.map { tile.blocks[it] }
-            val full = tr[ci].trim()
-            val raw = Vision.joinText(members.map { it.text }).take(70)
-            val tag = "[${ry}.${ci + 1} | $raw]" // GEÇİCİ teşhis: ham OCR metni
-            if (SentenceJoin.onePanel(members)) {
-                // Koyu panel: satırlara dağıtmadan tek kutuya tam cümle.
-                if (full.isNotEmpty()) put(SentenceJoin.union(members), "$tag $full")
-            } else {
-                val parts = SentenceJoin.split(full, members.map { it.text })
-                members.forEachIndexed { k, b -> parts[k]?.let { put(b, "$tag $it") } }
+
+        // Resim sınırı: önceki resmin altından / sonraki resmin üstüne uzanan cümleler birlikte çevrilir.
+        val seamOuts = ArrayList<SeamOut>()
+        if (join) {
+            try {
+                if (prevUrl != null && tile.ry0 == 0) {
+                    seamFor(prevUrl, url, referer)?.outs?.forEach { if (it.side == 1) seamOuts.add(it) }
+                }
+                if (nextUrl != null && tile.ry1 >= tile.h) {
+                    seamFor(url, nextUrl, referer)?.outs?.forEach { if (it.side == 0) seamOuts.add(it) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // sınır birleştirme başarısız: normal akış
             }
         }
+        val mine = seamOuts.filter { val cy = it.y + it.h / 2; cy >= tile.ry0 && cy < tile.ry1 }
+        val rest = tile.blocks.filter { b -> mine.none { o -> o.cover.any { c -> overlaps(b, c) } } }
+
+        // Cümle birleştirme: . ! ? görene kadar balonlar tek parça çevrilir, sonra balonlara dağıtılır.
+        // (Yapay zekâ motoru zaten bütün balonları sırayla ve bağlamıyla aldığı için birleştirilmez.)
+        val chains = if (join) SentenceJoin.chains(rest) else rest.indices.map { listOf(it) }
+        val tr = translateAll(chains.map { c -> Vision.joinText(c.map { rest[it].text }) })
+        val arr = JSONArray()
+        fun emit(x: Int, y: Int, w: Int, h: Int, bg: String, fg: String, text: String, s: String) {
+            arr.put(
+                JSONObject().put("text", text).put("x", x).put("y", y)
+                    .put("w", w).put("h", h).put("bg", bg).put("fg", fg).put("tr", s)
+            )
+        }
+        fun emitB(b: Block, s: String) = emit(b.x, b.y, b.w, b.h, b.bg, b.fg, b.text, s)
+        chains.forEachIndexed { ci, c ->
+            val members = c.map { rest[it] }
+            val full = tr[ci].trim()
+            if (SentenceJoin.onePanel(members)) {
+                // Koyu panel: satırlara dağıtmadan tek kutuya tam cümle.
+                if (full.isNotEmpty()) emitB(SentenceJoin.union(members), full)
+            } else {
+                val parts = SentenceJoin.split(full, members.map { it.text })
+                members.forEachIndexed { k, b -> parts[k]?.let { emitB(b, it) } }
+            }
+        }
+        for (o in mine) emit(o.x, o.y, o.w, o.h, o.bg, o.fg, "", o.tr)
         val out = JSONObject().put("W", tile.w).put("H", tile.h)
             .put("covered", JSONArray(listOf(tile.ry0, tile.ry1))).put("blocks", arr)
         synchronized(results) { results[key] = out.toString() }
         return out
+    }
+
+    private fun overlaps(b: Block, c: IntArray): Boolean {
+        val ix = max(0, min(b.x + b.w, c[0] + c[2]) - max(b.x, c[0]))
+        val iy = max(0, min(b.y + b.h, c[1] + c[3]) - max(b.y, c[1]))
+        return ix.toLong() * iy > 0.3 * min(b.w.toLong() * b.h, c[2].toLong() * c[3])
+    }
+
+    // ---------- resim sınırında cümle birleştirme ----------
+
+    private val seams = LinkedHashMap<String, Deferred<Seam?>>()
+
+    /** Aynı sınırı iki resim de ister; analiz ve çeviri bir kez yapılır, ikisi aynı sonucu kullanır. */
+    private suspend fun seamFor(aUrl: String, bUrl: String, referer: String): Seam? {
+        val k = "$aUrl|$bUrl"
+        val d = synchronized(seams) {
+            seams[k] ?: run {
+                while (seams.size >= 24) seams.remove(seams.keys.first())
+                val nd = scope.async {
+                    try {
+                        computeSeam(aUrl, bUrl, referer)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+                seams[k] = nd
+                nd
+            }
+        }
+        val r = d.await()
+        if (r == null) synchronized(seams) { if (seams[k] === d) seams.remove(k) }
+        return r
+    }
+
+    private suspend fun readEdge(file: File, bottom: Boolean): Tile {
+        val h = Src(file).use { it.h }
+        return if (bottom) readTile(file, max(0, h - EDGE), h) else readTile(file, 0, min(h, EDGE))
+    }
+
+    private suspend fun computeSeam(aUrl: String, bUrl: String, referer: String): Seam {
+        val fa = fileFor(aUrl, referer)
+        val fb = fileFor(bUrl, referer)
+        val ta = gate.withPermit { withContext(Dispatchers.Default) { readEdge(fa, true) } }
+        val tb = gate.withPermit { withContext(Dispatchers.Default) { readEdge(fb, false) } }
+        if (abs(ta.w - tb.w) > 0.02 * max(ta.w, tb.w)) return Seam(emptyList())
+
+        // Üstteki resmin altı, alttaki resmin üstüne dikilir: üstteki resim bir yükseklik kadar yukarı kaydırılır.
+        val items = ArrayList<SItem>()
+        for (b in ta.blocks) items.add(SItem(0, b, Block(b.text, b.x, b.y - ta.h, b.w, b.h, b.bg, b.fg, b.lh)))
+        for (b in tb.blocks) items.add(SItem(1, b, b))
+        items.sortWith(compareBy({ it.sh.y }, { it.sh.x }))
+        val chains = SentenceJoin.chains(items.map { it.sh })
+        val cross = chains.filter { c -> c.any { items[it].side == 0 } && c.any { items[it].side == 1 } }
+        if (cross.isEmpty()) return Seam(emptyList())
+
+        val tr = translateAll(cross.map { c -> Vision.joinText(c.map { items[it].sh.text }) })
+        val outs = ArrayList<SeamOut>()
+        cross.forEachIndexed { ci, c ->
+            val full = tr[ci].trim()
+            if (full.isEmpty()) return@forEachIndexed
+            val parts = SentenceJoin.split(full, c.map { items[it].sh.text })
+            for (side in 0..1) {
+                val idx = c.indices.filter { items[c[it]].side == side }
+                if (idx.isEmpty()) continue
+                val mem = idx.map { items[c[it]].orig }
+                if (mem.size > 1 && SentenceJoin.onePanel(mem)) {
+                    // Aynı resimdeki koyu panel satırları tek kutuda.
+                    val u = SentenceJoin.union(mem)
+                    val txt = idx.mapNotNull { parts[it] }.joinToString(" ").trim()
+                    outs.add(SeamOut(side, u.x, u.y, u.w, u.h, u.bg, u.fg, txt,
+                        mem.map { intArrayOf(it.x, it.y, it.w, it.h) }))
+                } else {
+                    for (k in idx) {
+                        val b = items[c[k]].orig
+                        parts[k]?.let {
+                            outs.add(SeamOut(side, b.x, b.y, b.w, b.h, b.bg, b.fg, it,
+                                listOf(intArrayOf(b.x, b.y, b.w, b.h))))
+                        }
+                    }
+                }
+            }
+        }
+        return Seam(outs)
     }
 
     // ---------- görsel indirme (WebView çerezleri + Referer ile) ----------
@@ -164,7 +284,7 @@ class Engine(
     private suspend fun fileFor(url: String, referer: String): File {
         val d = synchronized(downloads) {
             downloads[url] ?: run {
-                while (downloads.size >= 6) {
+                while (downloads.size >= 8) {
                     val old = downloads.keys.first()
                     downloads.remove(old)
                     cacheFile(old).delete()
