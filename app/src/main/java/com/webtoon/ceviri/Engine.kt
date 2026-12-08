@@ -127,21 +127,24 @@ class Engine(
         // (Yapay zekâ motoru zaten bütün balonları sırayla ve bağlamıyla aldığı için birleştirilmez.)
         val chains = if (join) SentenceJoin.chains(tile.blocks) else tile.blocks.indices.map { listOf(it) }
         val tr = translateAll(chains.map { c -> Vision.joinText(c.map { tile.blocks[it].text }) })
-        val shown = arrayOfNulls<String>(tile.blocks.size)
+        val arr = JSONArray()
+        fun put(b: Block, s: String) {
+            arr.put(
+                JSONObject().put("text", b.text).put("x", b.x).put("y", b.y)
+                    .put("w", b.w).put("h", b.h).put("bg", b.bg).put("fg", b.fg).put("tr", s)
+            )
+        }
         val ry = tile.ry0 // GEÇİCİ teşhis: parçanın başladığı satır
         chains.forEachIndexed { ci, c ->
-            val parts = SentenceJoin.split(tr[ci].trim(), c.map { tile.blocks[it].text })
-            c.forEachIndexed { k, bi -> shown[bi] = parts[k]?.let { "[${ry}.${ci + 1}] $it" } } // GEÇİCİ teşhis
-        }
-
-        val arr = JSONArray()
-        tile.blocks.forEachIndexed { k, b ->
-            val s = shown[k]
-            if (s != null) {
-                arr.put(
-                    JSONObject().put("text", b.text).put("x", b.x).put("y", b.y)
-                        .put("w", b.w).put("h", b.h).put("bg", b.bg).put("fg", b.fg).put("tr", s)
-                )
+            val members = c.map { tile.blocks[it] }
+            val full = tr[ci].trim()
+            val tag = "[${ry}.${ci + 1}]" // GEÇİCİ teşhis
+            if (SentenceJoin.onePanel(members)) {
+                // Koyu panel: satırlara dağıtmadan tek kutuya tam cümle.
+                if (full.isNotEmpty()) put(SentenceJoin.union(members), "$tag $full")
+            } else {
+                val parts = SentenceJoin.split(full, members.map { it.text })
+                members.forEachIndexed { k, b -> parts[k]?.let { put(b, "$tag $it") } }
             }
         }
         val out = JSONObject().put("W", tile.w).put("H", tile.h)
@@ -313,7 +316,8 @@ class Engine(
                 val (bg, fg, std) = Vision.sampleColors(px, w, h, Ln(x0, yy0, x1, yy1, ""))
                 if (std >= 50) continue // arka planı karışık: resim üstü efekt yazısı
                 if (members.all { it.weak } && std >= 20) continue
-                blocks.add(Block(t, x0, yy0 + ry0, x1 - x0, yy1 - yy0, bg, fg))
+                val lh = members.map { it.y1 - it.y0 }.sorted()[members.size / 2] // tipik satır yüksekliği (punto)
+                blocks.add(Block(t, x0, yy0 + ry0, x1 - x0, yy1 - yy0, bg, fg, lh))
             }
             blocks.sortWith(compareBy({ it.y }, { it.x })) // okuma sırası: yukarıdan aşağı
             Tile(src.w, src.h, ry0, ry1, blocks)

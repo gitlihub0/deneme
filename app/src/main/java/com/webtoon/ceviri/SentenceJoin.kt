@@ -8,6 +8,7 @@ import kotlin.math.min
  * Cümle birleştirme: okuma sırasındaki balonlar, bir cümle bitirici (. ! ?) görene kadar
  * tek parça olarak çevrilir. Böylece "MAY 16," / "YEAR 2167" ya da "THE DEMONS CRUSHED
  * HUMANITY'S" / "LAST STRONGHOLD." gibi ayrı okunmuş parçalar bağlamıyla çevrilir.
+ * Koyu altyazı panelinde sıkı duran satırlar nokta görülse de birleşir (virgül nokta okunabiliyor).
  */
 object SentenceJoin {
     /** Bir zincirde en fazla kaç balon birleşir (kaçak birleşmeye karşı emniyet). */
@@ -32,20 +33,55 @@ object SentenceJoin {
         return abs(x[0] - y[0]) + abs(x[1] - y[1]) + abs(x[2] - y[2])
     }
 
+    // Cümlenin sürdüğünü gösteren son imler: virgül, iki nokta, tire.
+    private val open = Regex("[,:\\-–—]\\z")
+
+    /** İkisi de aynı koyu / renkli zeminde ve hizalı (ortalı, sola yaslı ya da üst üste) mi? */
+    private fun panel(a: Block, b: Block): Boolean {
+        if (colorDist(a.bg, "#ffffff") <= 150 || colorDist(a.bg, b.bg) > 30) return false
+        val tol = 0.15 * max(a.w, b.w)
+        return abs((a.x + a.w / 2.0) - (b.x + b.w / 2.0)) <= tol || abs(a.x - b.x) <= tol ||
+            min(a.x + a.w, b.x + b.w) - max(a.x, b.x) >= 0.5 * min(a.w, b.w)
+    }
+
     /** b, a'nın hemen altında devam eden bir balon mu? */
     private fun near(a: Block, b: Block): Boolean {
         if (b.y <= a.y) return false
-        val href = min(a.h, b.h).toDouble()
+        val small = min(a.lh, b.lh).toDouble()
+        val big = max(a.lh, b.lh).toDouble()
         val gap = (b.y - (a.y + a.h)).toDouble()
-        // Koyu / renkli altyazı panelinde ortalanmış satırlar arasındaki boşluk daha büyük olabilir.
-        val panel = colorDist(a.bg, "#ffffff") > 150 && colorDist(a.bg, b.bg) <= 30 &&
-            abs((a.x + a.w / 2.0) - (b.x + b.w / 2.0)) <= 0.15 * max(a.w, b.w)
-        val maxGap = if (panel) 4.5 else MAX_GAP
-        if (gap > maxGap * href || gap < -0.3 * href) return false
+        val maxGap = when {
+            !panel(a, b) -> MAX_GAP * small
+            // Panelde boşluk iri yazıya göre de ölçülür; yarım kaldığı belliyse daha geniş.
+            else -> max(4.5 * small, (if (open.containsMatchIn(a.text.trimEnd())) 3.0 else 2.0) * big)
+        }
+        if (gap > maxGap || gap < -0.3 * small) return false
         val ovX = (min(a.x + a.w, b.x + b.w) - max(a.x, b.x)).toDouble()
         val cxDist = abs((a.x + a.w / 2.0) - (b.x + b.w / 2.0))
         if (!(ovX >= 0.25 * min(a.w, b.w) || cxDist <= 0.6 * max(a.w, b.w))) return false
         return colorDist(a.bg, b.bg) <= 90
+    }
+
+    /** a'dan sonra b aynı zincire girer mi? */
+    private fun continues(a: Block, b: Block): Boolean {
+        if (!near(a, b)) return false
+        if (!endsSentence(a.text)) return true
+        // Nokta görülse bile: koyu panelde sıkı duran satırlar tek parçadır.
+        return panel(a, b) && b.y - (a.y + a.h) <= 2.0 * min(a.lh, b.lh)
+    }
+
+    /** Zincir tek kutuda gösterilebilir mi? (hepsi aynı koyu panelde) */
+    fun onePanel(chain: List<Block>) = chain.size > 1 && chain.zipWithNext().all { (a, b) -> panel(a, b) }
+
+    /** Zinciri kaplayan tek balon. */
+    fun union(chain: List<Block>): Block {
+        val x = chain.minOf { it.x }
+        val y = chain.minOf { it.y }
+        return Block(
+            Vision.joinText(chain.map { it.text }), x, y,
+            chain.maxOf { it.x + it.w } - x, chain.maxOf { it.y + it.h } - y,
+            chain[0].bg, chain[0].fg, chain.maxOf { it.lh }
+        )
     }
 
     /** Okuma sırasındaki balon indekslerini zincirlere böler (her indeks tek zincirde). */
@@ -56,12 +92,12 @@ object SentenceJoin {
             if (used[i]) continue
             used[i] = true
             val c = arrayListOf(i)
-            while (c.size < MAX_BLOCKS && !endsSentence(blocks[c.last()].text)) {
+            while (c.size < MAX_BLOCKS) {
                 val a = blocks[c.last()]
                 var best = -1
                 var bestGap = Double.MAX_VALUE
                 for (j in blocks.indices) {
-                    if (used[j] || !near(a, blocks[j])) continue
+                    if (used[j] || !continues(a, blocks[j])) continue
                     val g = (blocks[j].y - (a.y + a.h)).toDouble()
                     if (g < bestGap) { bestGap = g; best = j }
                 }

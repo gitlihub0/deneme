@@ -8,7 +8,7 @@ import kotlin.math.min
 class Ln(val x0: Int, val y0: Int, val x1: Int, val y1: Int, val text: String, val weak: Boolean = false)
 
 /** Balon: birleşmiş metin + konum + renkler. y, görselin tamamına göre. */
-class Block(val text: String, val x: Int, val y: Int, val w: Int, val h: Int, val bg: String, val fg: String)
+class Block(val text: String, val x: Int, val y: Int, val w: Int, val h: Int, val bg: String, val fg: String, val lh: Int = h)
 
 /** server.py'deki balon gruplama / renk örnekleme mantığının Kotlin portu. */
 object Vision {
