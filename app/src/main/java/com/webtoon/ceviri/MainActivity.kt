@@ -101,11 +101,7 @@ class MainActivity : Activity() {
         }
         toggle = Button(this).apply {
             textSize = 12f
-            setOnClickListener { setEnabled(!prefs.enabled) }
-        }
-        val reloadBtn = Button(this).apply {
-            text = "⟳"
-            setOnClickListener { web.reload() }
+            setOnClickListener { this@MainActivity.setReading(!prefs.enabled) }
         }
         val settingsBtn = Button(this).apply {
             text = "⚙"
@@ -113,7 +109,6 @@ class MainActivity : Activity() {
         }
         bar.addView(urlBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(toggle)
-        bar.addView(reloadBtn)
         bar.addView(settingsBtn)
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -152,7 +147,7 @@ class MainActivity : Activity() {
         toggle.text = if (prefs.enabled) "Okuma: AÇIK" else "Okuma: KAPALI"
     }
 
-    private fun setEnabled(v: Boolean) {
+    private fun setReading(v: Boolean) {
         prefs.enabled = v
         refreshToggle()
         web.evaluateJavascript("window.__wtSet && window.__wtSet('enabled', $v)", null)
