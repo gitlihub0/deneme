@@ -128,9 +128,10 @@ class Engine(
         val chains = if (join) SentenceJoin.chains(tile.blocks) else tile.blocks.indices.map { listOf(it) }
         val tr = translateAll(chains.map { c -> Vision.joinText(c.map { tile.blocks[it].text }) })
         val shown = arrayOfNulls<String>(tile.blocks.size)
+        val ry = tile.ry0 // GEÇİCİ teşhis: parçanın başladığı satır
         chains.forEachIndexed { ci, c ->
             val parts = SentenceJoin.split(tr[ci].trim(), c.map { tile.blocks[it].text })
-            c.forEachIndexed { k, bi -> shown[bi] = parts[k] }
+            c.forEachIndexed { k, bi -> shown[bi] = parts[k]?.let { "[${ry}.${ci + 1}] $it" } } // GEÇİCİ teşhis
         }
 
         val arr = JSONArray()
@@ -199,8 +200,8 @@ class Engine(
     private fun snap(src: Src, b: Int): Int {
         if (b <= 0) return 0
         if (b >= src.h) return src.h
-        val lo = max(1, b - 250)
-        val hi = min(src.h - 1, b + 250)
+        val lo = max(1, b - 400)
+        val hi = min(src.h - 1, b + 400)
         if (hi - lo < 2) return b
         val bmp = src.region(lo, hi)
         val w = bmp.width
@@ -208,23 +209,35 @@ class Engine(
         val px = IntArray(w * h)
         bmp.getPixels(px, 0, w, 0, 0, w, h)
         bmp.recycle()
+        // En GENİŞ düz bandın ortasından kes: altyazı satırları arasındaki dar boşluk cümleyi bölmesin.
+        // Eşit genişlikte olanlardan hedefe en yakın olan seçilir.
         var best = -1
-        var bd = Int.MAX_VALUE
-        for (row in 0 until h) {
-            var sum = 0.0
-            var sq = 0.0
-            for (x in 0 until w) {
-                val c = px[row * w + x]
-                val v = 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
-                sum += v
-                sq += v * v
+        var bestLen = 0
+        var start = -1
+        for (row in 0..h) {
+            var flat = false
+            if (row < h) {
+                var sum = 0.0
+                var sq = 0.0
+                for (x in 0 until w) {
+                    val c = px[row * w + x]
+                    val v = 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
+                    sum += v
+                    sq += v * v
+                }
+                val mean = sum / w
+                flat = Math.sqrt(max(0.0, sq / w - mean * mean)) < 3.0
             }
-            val mean = sum / w
-            val sd = Math.sqrt(max(0.0, sq / w - mean * mean))
-            if (sd < 3.0) {
-                val y = row + lo
-                val dd = abs(y - b)
-                if (dd < bd) { bd = dd; best = y }
+            if (flat) {
+                if (start < 0) start = row
+            } else if (start >= 0) {
+                val len = row - start
+                val mid = lo + start + len / 2
+                if (len > bestLen || (len == bestLen && abs(mid - b) < abs(best - b))) {
+                    bestLen = len
+                    best = mid
+                }
+                start = -1
             }
         }
         return if (best < 0) b else best
