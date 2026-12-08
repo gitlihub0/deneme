@@ -138,7 +138,8 @@ class Engine(
         chains.forEachIndexed { ci, c ->
             val members = c.map { tile.blocks[it] }
             val full = tr[ci].trim()
-            val tag = "[${ry}.${ci + 1}]" // GEÇİCİ teşhis
+            val raw = Vision.joinText(members.map { it.text }).take(70)
+            val tag = "[${ry}.${ci + 1} | $raw]" // GEÇİCİ teşhis: ham OCR metni
             if (SentenceJoin.onePanel(members)) {
                 // Koyu panel: satırlara dağıtmadan tek kutuya tam cümle.
                 if (full.isNotEmpty()) put(SentenceJoin.union(members), "$tag $full")
@@ -246,8 +247,15 @@ class Engine(
         return if (best < 0) b else best
     }
 
-    /** Görseli okur; kutuları scale ile asıl boyuta çevirir, mevcut satırlarla çakışanları atlar. */
-    private suspend fun addLines(lines: MutableList<Ln>, img: Bitmap, scale: Float, w: Int, h: Int) {
+    /**
+     * Görseli okur; kutuları scale ile asıl boyuta çevirir.
+     * Mevcut bir satırla çakışan okuma, yalnızca açıkça daha iyiyse (güven + bozukluk puanı) onun yerine geçer.
+     * gate verilirse (sadeleştirilmiş görüntü) yalnız çerçeveli yazı gibi görünen kutular kabul edilir.
+     */
+    private suspend fun addLines(
+        lines: MutableList<Ln>, img: Bitmap, scale: Float, w: Int, h: Int,
+        gate: ((Int, Int, Int, Int) -> Boolean)? = null
+    ) {
         val text = recognizer.process(InputImage.fromBitmap(img, 0)).await()
         val earlier = lines.toList()
         for (tb in text.textBlocks) for (l in tb.lines) {
@@ -262,12 +270,23 @@ class Engine(
             val x1 = min(w, (r.right * scale).toInt())
             val y1 = min(h, (r.bottom * scale).toInt())
             if (x1 <= x0 || y1 <= y0) continue
-            val seen = earlier.any { e ->
+            if (gate != null && !gate(x0, y0, x1, y1)) continue
+            val hit = ArrayList<Int>()
+            for (k in earlier.indices) {
+                val e = earlier[k]
                 val ix = max(0, min(x1, e.x1) - max(x0, e.x0))
                 val iy = max(0, min(y1, e.y1) - max(y0, e.y0))
-                ix * iy > 0.3 * min((x1 - x0) * (y1 - y0), (e.x1 - e.x0) * (e.y1 - e.y0))
+                if (ix * iy > 0.3 * min((x1 - x0) * (y1 - y0), (e.x1 - e.x0) * (e.y1 - e.y0))) hit.add(k)
             }
-            if (!seen) lines.add(Ln(x0, y0, x1, y1, t, weak))
+            val nl = Ln(x0, y0, x1, y1, t, weak, max(0f, c))
+            val qn = OcrAssist.quality(t, c)
+            if (hit.isEmpty()) {
+                if (gate == null || qn >= 0.45) lines.add(nl)
+            } else if (hit.size == 1) {
+                val k = hit[0]
+                val old = earlier[k]
+                if (lines[k] === old && qn > OcrAssist.quality(old.text, old.conf) + 0.08) lines[k] = nl
+            }
         }
     }
 
@@ -295,9 +314,22 @@ class Engine(
                         small.recycle()
                     }
                 }
+                // Üçüncü okuma: çerçeveli yazı varsa dolguyu siyaha çevirip tekrar oku.
+                val o = OcrAssist.analyse(px, w, h)
+                if (o != null && OcrAssist.worthReading(o)) {
+                    val sb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    try {
+                        sb.setPixels(OcrAssist.render(o), 0, w, 0, 0, w, h)
+                        addLines(lines, sb, 1f, w, h) { gx0, gy0, gx1, gy1 -> OcrAssist.outlinedBox(o, gx0, gy0, gx1, gy1) }
+                    } finally {
+                        sb.recycle()
+                    }
+                }
             } finally {
                 bmp.recycle()
             }
+            // OCR'ın nokta okuduğu virgülleri piksellerden düzelt.
+            for (i in lines.indices) lines[i] = OcrAssist.fixComma(px, w, h, lines[i])
 
             val blocks = ArrayList<Block>()
             for (g in Vision.groupLines(px, w, h, lines)) {
