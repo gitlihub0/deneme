@@ -230,6 +230,31 @@ class Engine(
         return if (best < 0) b else best
     }
 
+    /** Görseli okur; kutuları scale ile asıl boyuta çevirir, mevcut satırlarla çakışanları atlar. */
+    private suspend fun addLines(lines: MutableList<Ln>, img: Bitmap, scale: Float, w: Int, h: Int) {
+        val text = recognizer.process(InputImage.fromBitmap(img, 0)).await()
+        val earlier = lines.toList()
+        for (tb in text.textBlocks) for (l in tb.lines) {
+            val r = l.boundingBox ?: continue
+            val t = l.text.trim()
+            if (t.isEmpty()) continue
+            val c = l.confidence
+            if (c > 0f && c < 0.25f) continue
+            val weak = c > 0f && c < 0.5f // orta güven: yalnız düz zeminde kabul edilir
+            val x0 = max(0, (r.left * scale).toInt())
+            val y0 = max(0, (r.top * scale).toInt())
+            val x1 = min(w, (r.right * scale).toInt())
+            val y1 = min(h, (r.bottom * scale).toInt())
+            if (x1 <= x0 || y1 <= y0) continue
+            val seen = earlier.any { e ->
+                val ix = max(0, min(x1, e.x1) - max(x0, e.x0))
+                val iy = max(0, min(y1, e.y1) - max(y0, e.y0))
+                ix * iy > 0.3 * min((x1 - x0) * (y1 - y0), (e.x1 - e.x0) * (e.y1 - e.y0))
+            }
+            if (!seen) lines.add(Ln(x0, y0, x1, y1, t, weak))
+        }
+    }
+
     private suspend fun readTile(file: File, y0: Int?, y1: Int?): Tile {
         return Src(file).use { src ->
             val ry0 = if (y0 == null || y1 == null) 0 else snap(src, y0)
@@ -241,26 +266,21 @@ class Engine(
             val h = bmp.height
             val px = IntArray(w * h)
             bmp.getPixels(px, 0, w, 0, 0, w, h)
-            val text = try {
-                recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
+            // İki okuma: önce asıl boyut, sonra yarı boyut. Çok iri yazılar ilk okumada kaçabiliyor;
+            // ikinci okumadan yalnız ilkinde bulunmayan satırlar eklenir.
+            val lines = ArrayList<Ln>()
+            try {
+                addLines(lines, bmp, 1f, w, h)
+                if (w >= 64 && h >= 64) {
+                    val small = Bitmap.createScaledBitmap(bmp, w / 2, h / 2, true)
+                    try {
+                        addLines(lines, small, 2f, w, h)
+                    } finally {
+                        small.recycle()
+                    }
+                }
             } finally {
                 bmp.recycle()
-            }
-
-            val lines = ArrayList<Ln>()
-            for (tb in text.textBlocks) for (l in tb.lines) {
-                val r = l.boundingBox ?: continue
-                val t = l.text.trim()
-                if (t.isEmpty()) continue
-                val c = l.confidence
-                if (c > 0f && c < 0.25f) continue
-                val weak = c > 0f && c < 0.5f // orta güven: yalnız düz zeminde kabul edilir
-                val x0 = max(0, r.left)
-                val yy0 = max(0, r.top)
-                val x1 = min(w, r.right)
-                val yy1 = min(h, r.bottom)
-                if (x1 <= x0 || yy1 <= yy0) continue
-                lines.add(Ln(x0, yy0, x1, yy1, t, weak))
             }
 
             val blocks = ArrayList<Block>()
