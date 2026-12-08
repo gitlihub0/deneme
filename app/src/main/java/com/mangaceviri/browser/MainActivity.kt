@@ -51,6 +51,8 @@ class MainActivity : AppCompatActivity() {
 
         val initialTab = createNewTab(switchToIt = true)
         initialTab.session.loadUri("https://mangadex.org")
+
+        UpdateChecker(this, "gitlihub0", "deneme").checkForUpdates()
     }
 
     private fun setupToolbar() {
